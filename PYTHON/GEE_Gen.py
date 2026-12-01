@@ -4,10 +4,10 @@
 
 import ee
 try:
-    ee.Initialize(project='apt-trainer-483518-q8')
+    ee.Initialize(project='PROJECTNAME')
 except Exception:
     ee.Authenticate()
-    ee.Initialize(project='apt-trainer-483518-q8')
+    ee.Initialize(project='PROJECTNAME')
 from functools import reduce
 
 from datetime import datetime
