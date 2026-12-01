@@ -1,3 +1,7 @@
+########################### 
+# General GEE Importer
+########################### 
+
 import ee
 try:
     ee.Initialize(project='apt-trainer-483518-q8')
@@ -7,7 +11,7 @@ except Exception:
 from functools import reduce
 
 from datetime import datetime
-from dateutil.relativedelta import relativedelta   # add these two to the imports at the top
+from dateutil.relativedelta import relativedelta   
 
 ########################### 
 #Imports
@@ -104,7 +108,7 @@ TEMPORAL_SPATIAL_FILTER = ee.Filter.And(
   )
 ) 
 
-def match_and_reduce(sites, image_col, scale, band0, days=10):
+def match_and_reduce(sites, image_col, scale, band0, days=14):
     ms = days * 24 * 60 * 60 * 1000
     filt = ee.Filter.And(
         ee.Filter.maxDifference(difference=ms,
@@ -143,53 +147,65 @@ def match_and_reduce(sites, image_col, scale, band0, days=10):
 
     return joined.map(pick)
     
-def matchAndReduce_at(sites, imageCol, scale, days, suffix, tol_days=10):
+def matchAndReduce_at(sites, imageCol, scale, days, suffix, band0, tol_days=14):
     ms = 24 * 60 * 60 * 1000
 
-    def add_lag(f):
-        return f.set('lag_time',
-                     ee.Number(f.get('system:time_start')).subtract(days * ms))
-    lagged = sites.map(add_lag)
+    lagged = sites.map(lambda f: f.set(
+        'lag_time', ee.Number(f.get('system:time_start')).subtract(days * ms)))
 
-    def imgfind(feature):
-        img = ee.Image(feature.get('closestImage'))
-        values = img.reduceRegion(
-            reducer=ee.Reducer.median(),
-            geometry=feature.geometry(),
-            scale=scale,
-            maxPixels=1e9,
-            bestEffort=True)
-        new_keys = values.keys().map(lambda k: ee.String(k).cat(suffix))
-        renamed = ee.Dictionary.fromLists(new_keys, values.values())
-        # actual days between the site date and the matched image
-        actual = (ee.Number(feature.get('system:time_start'))
-                  .subtract(ee.Number(img.get('system:time_start')))
-                  .divide(ms))
-        return (feature.set(renamed)
-                .set('daysBefore' + suffix, actual)
-                .set('img_date' + suffix, img.date().format('YYYY-MM-dd')))
-
-    FILTER = ee.Filter.And(
+    filt = ee.Filter.And(
         ee.Filter.maxDifference(difference=tol_days * ms,
                                 leftField='lag_time',
                                 rightField='system:time_start'),
         ee.Filter.intersects(leftField='.geo', rightField='.geo'))
 
-    join = ee.Join.saveBest(matchKey='closestImage', measureKey='lagDiff')
-    return join.apply(lagged, imageCol, FILTER).map(imgfind)
+    join = ee.Join.saveAll(matchesKey='candidates', outer=True)
+    joined = join.apply(lagged, imageCol, filt)
+
+    def pick(feature):
+        target = ee.Number(feature.get('lag_time'))
+        site_t = ee.Number(feature.get('system:time_start'))
+        cands = ee.List(feature.get('candidates'))
+
+        def per_img(img):
+            img = ee.Image(img)
+            vals = img.reduceRegion(
+                reducer=ee.Reducer.median(), geometry=feature.geometry(),
+                scale=scale, maxPixels=1e9, bestEffort=True)
+            t = ee.Number(img.get('system:time_start'))
+            return (ee.Feature(None, vals)
+                    .set('diff', target.subtract(t).abs())
+                    .set('img_t', t))
+
+        fc = (ee.FeatureCollection(cands.map(per_img))
+              .filter(ee.Filter.notNull([band0]))
+              .sort('diff'))
+
+        def with_best():
+            best = ee.Feature(fc.first())
+            props = best.toDictionary().remove(['diff', 'img_t'])
+            new_keys = props.keys().map(lambda k: ee.String(k).cat(suffix))
+            t = ee.Number(best.get('img_t'))
+            return (feature.set(ee.Dictionary.fromLists(new_keys, props.values()))
+                    .set('daysBefore' + suffix, site_t.subtract(t).divide(ms))
+                    .set('img_date' + suffix, ee.Date(t).format('YYYY-MM-dd')))
+
+        out = ee.Feature(ee.Algorithms.If(fc.size().gt(0), with_best(), feature))
+        return out.set('candidates', None).set('lag_time', None)
+
+    return joined.map(pick)
 
 
-def matchAndReduce30(sites, imageCol, scale):
-    return matchAndReduce_at(sites, imageCol, scale, 30, '_30')
+def matchAndReduce30(sites, imageCol, scale, band0):
+    return matchAndReduce_at(sites, imageCol, scale, 30, '_30', band0)
 
-def matchAndReduce60(sites, imageCol, scale):
-    return matchAndReduce_at(sites, imageCol, scale, 60, '_60')
+def matchAndReduce60(sites, imageCol, scale, band0):
+    return matchAndReduce_at(sites, imageCol, scale, 60, '_60', band0)
+# def matchAndReduce90(sites, imageCol, scale):
+#     return matchAndReduce_at(sites, imageCol, scale, 90, '_90')
 
-def matchAndReduce90(sites, imageCol, scale):
-    return matchAndReduce_at(sites, imageCol, scale, 90, '_90')
-
-def matchAndReduce120(sites, imageCol, scale):
-    return matchAndReduce_at(sites, imageCol, scale, 120, '_120')
+# def matchAndReduce120(sites, imageCol, scale):
+#     return matchAndReduce_at(sites, imageCol, scale, 120, '_120')
 
 
 
@@ -234,7 +250,7 @@ def preprocess(config, image_start, end_date):
 
 def FMport(start_date, end_date, pf_type, folder='GEE_Py_Data'):
     image_start = ee.Date(start_date).advance(-120, 'day')
-    start_year, end_year = start_date[:4], end_date[:4]    
+    start_year, end_year = start_date[:4], end_date[:4]
     sites = (LFMC
         .filterBounds(bound)
         .map(add_time_and_buffer)
@@ -245,22 +261,32 @@ def FMport(start_date, end_date, pf_type, folder='GEE_Py_Data'):
 
     def combine_each(current, config):
         processed = preprocess(config, image_start, end_date)
-        output0 = match_and_reduce(current, processed, config['scale'], config['newnames'][0])
-        output30 = matchAndReduce30(output0, processed, config['scale'])
-        output60 = matchAndReduce60(output30, processed, config['scale'])
-        # output90 = matchAndReduce90(output60,processed, config['scale'])
-        # output120 = matchAndReduce120(output90,processed, config['scale'])
-        # i commented the last 2 out for simplicity but i can uncomment if i decide i want to include them 
+        b0 = config['newnames'][0]
+        output0  = match_and_reduce(current, processed, config['scale'], b0)
+        output30 = matchAndReduce30(output0, processed, config['scale'], b0)
+        output60 = matchAndReduce60(output30, processed, config['scale'], b0)
         return output60
-        
+
     combined_sites = reduce(combine_each, COLLECTIONS, sites)
+
+    # pin the export columns so none can vanish
+    base = [p for p in sites.first().propertyNames().getInfo()
+            if not p.startswith('system:')]
+    cols = base[:]
+    for cfg in COLLECTIONS:
+        for suf in ['_0', '_30', '_60']:
+            cols += [n + suf for n in cfg['newnames']]
+    cols += ['matched_img_date',
+             'daysBefore_30', 'img_date_30',
+             'daysBefore_60', 'img_date_60']
 
     task = ee.batch.Export.table.toDrive(
         collection=combined_sites,
         description=f'WUS{end_year}{pf_type}_export',
         folder=folder,
         fileNamePrefix=f'{start_date}_{end_date}_{pf_type.upper()}',
-        fileFormat='CSV'
+        fileFormat='CSV',
+        selectors=cols
     )
     task.start()
     return task
@@ -268,6 +294,7 @@ def FMport(start_date, end_date, pf_type, folder='GEE_Py_Data'):
 ########################### 
 # FMport batched
 ###########################   
+
 
 def FMbatch(start_date, end_date, pf_type, folder='GEE_Py_Data', chunk_months=12):
     fmt = '%Y-%m-%d'
@@ -281,6 +308,10 @@ def FMbatch(start_date, end_date, pf_type, folder='GEE_Py_Data', chunk_months=12
         tasks.append(task)
         window_start = window_end
     return tasks
+
+
+
+
 
 
 
