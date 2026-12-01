@@ -1,2 +1,2 @@
-# LFMC_Pipeline
-Pipeline for automating LFMC data downloads from GEE into python
+# LFMC_GB
+Pipeline for automating LFMC data downloads from GEE into python, and GB Model Code
